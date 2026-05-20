@@ -181,6 +181,7 @@ def reload(
     device: torch.device,
     original_size: list[int] | None = None,
     original_stride: list[int] | None = None,
+    prefetch_dependency: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Async reload a CPU tensor to GPU on the dedicated transfer stream.
 
@@ -191,11 +192,19 @@ def reload(
     ``original_size`` and ``original_stride`` restore the GPU tensor's
     original layout (which may be non-contiguous, e.g. from transpose).
     When None, the tensor's own size/stride are used.
+
+    ``prefetch_dependency``, when given, makes the transfer stream wait on
+    the current compute stream before starting the H2D copy -- staggering
+    this reload behind a specific point in the graph instead of racing
+    ahead of it on the shared transfer stream.
     """
     size = original_size if original_size is not None else list(tensor.shape)
     stride = original_stride if original_stride is not None else list(tensor.stride())
     transfer_stream = _get_or_create_transfer_stream(device)
     current_stream = torch.accelerator.current_stream(device)
+
+    if prefetch_dependency is not None:
+        transfer_stream.wait_stream(current_stream)
 
     result = torch.empty_strided(size, stride, dtype=tensor.dtype, device=device)
     completion_event = _register_wait(result, device)
@@ -212,6 +221,7 @@ def _(
     device: torch.device,
     original_size: list[int] | None = None,
     original_stride: list[int] | None = None,
+    prefetch_dependency: torch.Tensor | None = None,
 ) -> torch.Tensor:
     size = original_size if original_size is not None else list(tensor.shape)
     stride = original_stride if original_stride is not None else list(tensor.stride())
