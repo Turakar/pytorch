@@ -9271,6 +9271,13 @@ def process_subgraph_nodes(graph_module: torch.fx.GraphModule, args: list[Any]):
 from torch._inductor.fx_passes.control_dependencies import control_deps
 
 
+def _flatten_control_deps(deps, dep_names: list[str]) -> None:
+    for dep in pytree.tree_leaves(deps):
+        if isinstance(dep, IRNode):
+            dep.realize()
+            dep_names.append(dep.get_name())
+
+
 @register_lowering(control_deps, type_promotion_kind=None)
 def control_deps_op_lowering(additional_deps, subgraph_fn, *args):
     """
@@ -9299,8 +9306,7 @@ def control_deps_op_lowering(additional_deps, subgraph_fn, *args):
             dep_ir_node.realize()
             dep_names.append(dep_ir_node.get_name())
         if isinstance(orig_node, torch.fx.Node):
-            found = V.graph._void_ctrl_dep_op_names.get(orig_node, [])
-            dep_names.extend(found)
+            dep_names.extend(V.graph._void_ctrl_dep_op_names.get(orig_node, []))
 
     original_args = V.graph.current_node.args
     arg_offset = 2  # first two args (additional_deps, subgraph)
@@ -9360,9 +9366,32 @@ def control_deps_op_lowering(additional_deps, subgraph_fn, *args):
             V.graph.additional_buffer_deps[op_name].add(dep_name)
 
     # Pass-through versioning: inputs that are also outputs get an
-    # OrderingOutput so future readers are ordered after all subgraph ops.
+    # OrderingBarrier so future readers are ordered after all subgraph ops.
+    #
+    # REBASE NOTE (unresolved -- see notes/plans/2026-08-24-fixing-pr-185015.md
+    # in torch-glm for the full writeup): upstream's TODO right below says
+    # "if control_deps ever wraps ops that truly mutate a pass-through (not
+    # just ordering), this needs MutationOutput instead of OrderingBarrier."
+    # That's exactly the activation-offloading case: ao.wait_tensor's keepalive
+    # branch does a real mutation (storage.resize_(0)), but OrderingBarrier
+    # deliberately does NOT call V.graph.mark_buffer_mutated() (see its
+    # docstring), while ir.MutationOutput does. Using OrderingBarrier here
+    # unconditionally (the upstream default, kept below since it's what every
+    # other control_deps caller -- record_event/wait_event/wait_stream in
+    # streams.py -- relies on and is proven not to regress) means the buffer-
+    # reuse pass stays unaware of wait_tensor's storage mutation. This is the
+    # same bug the handoff note's investigation hit from outside (bug #2:
+    # buffer-reuse pass handing out a "dead" slot wait_tensor already shrank).
+    # The PR's own fix here (using ir.MutationOutput unconditionally for every
+    # pass-through, see git history on this hunk) is too broad: it would mark
+    # ordering-only control_deps users as mutating too, which is exactly what
+    # OrderingBarrier's docstring says to avoid (extra lifetime extension /
+    # mark_buffer_mutated side effects) for those callers. The real fix needs
+    # control_deps_op_lowering to distinguish genuinely-mutating wrapped ops
+    # (ao.wait_tensor) from ordering-only ones (sync ops) and choose
+    # MutationOutput vs OrderingBarrier per-dep accordingly -- not done here.
     # TODO: if control_deps ever wraps ops that truly mutate a pass-through
-    # (not just ordering), this needs MutationOutput instead of OrderingOutput.
+    # (not just ordering), this needs MutationOutput instead of OrderingBarrier.
     input_names = OrderedSet()
     for a in args:
         if isinstance(a, IRNode):
@@ -9553,7 +9582,9 @@ def with_effects(token, op, *args, **kwargs):
             # Patch has_side_effects to return True
             new_op.has_side_effects = lambda: True  # pyrefly: ignore[missing-attribute]
             if prev_effect_buffer:
-                op_name = new_op.get_name()  # pyrefly: ignore[missing-attribute]
+                op_name = (
+                    new_op.get_operation_name()
+                )  # pyrefly: ignore[missing-attribute]
                 V.graph.additional_star_deps[op_name].add(prev_effect_buffer.get_name())
         # Update the effectful ops chain to point to the latest operation
         V.graph.effectful_ops[effect_type] = (

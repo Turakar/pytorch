@@ -1431,6 +1431,52 @@ class _VersionWrapper:
         return self.val if self.unpack_hook is None else self.unpack_hook(self.val)
 
 
+class _OffloadWrapper:
+    # Correctness-first eager fallback for CPU_OFFLOAD SAC policies.
+    def __init__(self, val) -> None:
+        self.val: torch.Tensor | Any = val
+        self.device: torch.device | None = None
+        self.version: int | None = None
+        self.ref: ReferenceType[torch.Tensor] | None = None
+        if not isinstance(val, torch.Tensor) or val.device.type == "cpu":
+            return
+
+        self.device = val.device
+        self.version = val._version
+        self.ref = weakref.ref(val)
+        if val.layout == torch.strided:
+            self.val = torch.empty_strided(
+                tuple(val.size()),
+                tuple(val.stride()),
+                dtype=val.dtype,
+                device="cpu",
+                pin_memory=val.device.type == "cuda",
+            )
+            self.val.copy_(val, non_blocking=val.device.type == "cuda")
+        else:
+            self.val = val.to("cpu")
+
+    def get_val(self, allow_cache_entry_mutation):
+        if (
+            self.version is not None
+            and not allow_cache_entry_mutation
+            and self.ref is not None
+        ):
+            original = self.ref()
+            if original is not None and original._version != self.version:
+                raise RuntimeError(
+                    "Tensor cached during selective activation checkpoint has been mutated"
+                )
+        if self.device is None:
+            return self.val
+        non_blocking = (
+            isinstance(self.val, torch.Tensor)
+            and self.val.device.type == "cpu"
+            and self.val.is_pinned()
+        )
+        return self.val.to(self.device, non_blocking=non_blocking)
+
+
 def _detach_helper(x):
     # We detach for two separate reasons:
     # - For view ops, we need to ensure that when the tensor is returned from
@@ -1600,10 +1646,6 @@ class _CachingTorchDispatchMode(TorchDispatchMode):
         if policy in (
             CheckpointPolicy.MUST_SAVE,
             CheckpointPolicy.PREFER_SAVE,
-            # CPU_OFFLOAD policies require the value to be saved across the autograd
-            # boundary so the compile-time offload pipeline can lift it to CPU. Under
-            # compile, the actual D2H/H2D is inserted by the activation offloading
-            # pass; under eager we behave like MUST_SAVE (no transfer) for now.
             CheckpointPolicy.MUST_CPU_OFFLOAD,
             CheckpointPolicy.PREFER_CPU_OFFLOAD,
         ) or is_compiling:
@@ -1612,12 +1654,9 @@ class _CachingTorchDispatchMode(TorchDispatchMode):
             # saved-tensors hooks (if any): hooks like save_on_cpu must see
             # every tensor retained until backward, whether autograd or SAC
             # holds it. Skipped under compile, where storage is a tracing
-            # artifact rather than a real cache.
-            #
-            # Honoring the hooks is a BC break, so it is gated behind the
-            # respect_saved_tensors_hooks opt-in on checkpoint(), which defaults
-            # to the legacy behavior (hooks bypassed). When a user hook is
-            # actually in scope we warn, since the default will flip.
+            # artifact rather than a real cache. Also skipped for eager
+            # CPU_OFFLOAD tensors, which get _OffloadWrapper's own transfer
+            # instead (the two mechanisms aren't composed -- untested).
             user_hooks = None if is_compiling else _current_user_saved_tensors_hooks()
             if user_hooks is not None:
                 respects = self.respect_saved_tensors_hooks
@@ -1637,8 +1676,19 @@ class _CachingTorchDispatchMode(TorchDispatchMode):
                 if not respects:
                     user_hooks = None
 
+            # Eager CPU_OFFLOAD tensors use _OffloadWrapper's own real D2H/H2D
+            # transfer (correctness-first fallback); everything else -- including
+            # CPU_OFFLOAD under compile, where the activation-offloading pass
+            # inserts the actual async transfer -- uses _VersionWrapper.
+            use_offload_wrapper = not is_compiling and policy in (
+                CheckpointPolicy.MUST_CPU_OFFLOAD,
+                CheckpointPolicy.PREFER_CPU_OFFLOAD,
+            )
+
             def wrap(x):
                 x = _detach_helper(x)
+                if use_offload_wrapper:
+                    return _OffloadWrapper(x)
                 if user_hooks is not None and isinstance(x, torch.Tensor):
                     return _VersionWrapper(user_hooks[0](x), unpack_hook=user_hooks[1])
                 return _VersionWrapper(x)
