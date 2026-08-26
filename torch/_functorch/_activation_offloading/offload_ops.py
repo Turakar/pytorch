@@ -251,8 +251,24 @@ def _(
     return torch.empty_strided(size, stride, dtype=tensor.dtype, device=device)
 
 
-# ao::wait_tensor is defined via torch.library with an aliasing schema so the
-# output can alias the input (custom_op forbids this).
+# ao::wait_tensor is defined via torch.library rather than custom_op because it needs a
+# hand-written schema.
+#
+# The schema is deliberately NON-aliasing, matching _c10d_functional::wait_tensor
+# ("wait_tensor(Tensor tensor) -> Tensor", Functional.cpp:753), which this op is modelled
+# on and which likewise just returns its input. An earlier version annotated it as
+# "Tensor(a) tensor ... -> Tensor(a)". That is rejected outright by functionalization the
+# moment anything re-traces a graph containing it:
+#
+#   RuntimeError: Found a custom (non-ATen) operator whose output has alias annotations:
+#   ao::wait_tensor(Tensor(a) tensor, ...) -> Tensor(a). We only support functionalizing
+#   operators whose outputs do not have alias annotations
+#
+# which is what blocks compiled autograd, and therefore blocks
+# optimize_ddp="python_reducer" -- the only DDP mode that does not split the forward into
+# per-bucket subgraphs. Inductor already knows this op returns its input (see the
+# wait_tensor handling in _inductor/lowering.py) and has_side_effect below keeps it from
+# being DCE'd, so the annotation was not what kept the aliasing correct.
 #
 # Uses CompositeExplicitAutograd (single impl for all devices) because the
 # offload case has mixed-device args: ``tensor`` is CPU (the offload result)
@@ -278,7 +294,7 @@ def _(
 # before the transfer finishes.
 _lib = torch.library.Library("ao", "DEF")
 _lib.define(
-    "wait_tensor(Tensor(a) tensor, Tensor? keepalive=None, Tensor? last_use_of_storage=None) -> Tensor(a)"
+    "wait_tensor(Tensor tensor, Tensor? keepalive=None, Tensor? last_use_of_storage=None) -> Tensor"
 )
 
 
