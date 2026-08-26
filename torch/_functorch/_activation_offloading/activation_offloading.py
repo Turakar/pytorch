@@ -205,17 +205,36 @@ def offload_activation_fw_async(graph: fx.Graph) -> None:
         else:
             last_user: fx.Node = node
 
-        # Push the offload one hop further: past the downstream ops of the
-        # last consumer. If the very next op (e.g., down-proj mm) allocates a
-        # large output, the allocator may otherwise need to wait on the D2H
-        # stream before reusing memory. Pushing past that op lets the D2H
-        # overlap with later compute (attention, next layer).
+        # Where the *wait* may first be placed: one hop past the last consumer, so
+        # `last_use_of_storage=last_user` below is a backward-looking edge and the
+        # graph stays topologically valid. activation_offload_sink_wait_async sinks
+        # it further from here.
         if downstream := _find_all_effective_users(last_user, op_types):
-            insert_after = max(downstream, key=lambda n: node_to_index[n])
+            wait_after = max(downstream, key=lambda n: node_to_index[n])
         else:
-            insert_after = last_user
+            wait_after = last_user
 
-        with graph.inserting_after(insert_after):
+        # Submit the D2H immediately after the producer, NOT after the last consumer.
+        # `ao.offload` opens with transfer_stream.wait_stream(current_stream), which on
+        # an in-order compute stream waits for whatever is at the stream's tail when the
+        # op runs -- so the op's graph position *is* the copy's start time. Placed past
+        # the last consumer, the copy could not begin until all of the tensor's readers
+        # had finished; placed at the producer it begins as soon as the value exists and
+        # overlaps every one of those readers. That window is free: the tensor is
+        # resident for its whole live range regardless, so copying inside it costs no
+        # extra memory and does not consume the residency budget the wait is charged to.
+        # Measured on a 12-block model at seq 131072: the 576 MiB QKV activation is
+        # produced ~2.5-3.6 ms before its last reader (mostly flash attention), against a
+        # 3.61 ms D2H -- i.e. most of the copy fits in the free window, where previously
+        # none of it did and 2.75 ms of every one was an exposed stall.
+        #
+        # The old placement was justified by allocator reuse: pushing past the last
+        # consumer meant the next op's output allocation would not have to sync on the
+        # D2H stream. That still holds -- record_stream marks the source block for the
+        # transfer stream either way, and the compiler still frees it after the last
+        # consumer -- except the copy now finishes earlier, so any such deferral is
+        # shorter, not longer.
+        with graph.inserting_after(node):
             offload_node: fx.Node = graph.call_function(
                 torch.ops.ao.offload.default,
                 args=(node,),
@@ -229,10 +248,15 @@ def offload_activation_fw_async(graph: fx.Graph) -> None:
         # protects allocator reuse, but Inductor can also reuse planned buffers
         # within the compiled graph; this edge prevents an async D2H from
         # reading a buffer after later forward compute has overwritten it.
-        with graph.inserting_after(offload_node):
+        with graph.inserting_after(wait_after):
+            # last_use_of_storage=last_user, the real last effective consumer already
+            # computed above to pick the insertion point -- not `node` itself, which is
+            # already an implicit dependency via offload_node and so imposed no ordering
+            # constraint at all, leaving the scheduler free to hoist this wait (and its
+            # storage-freeing side effect) above node's actual last reader.
             wait_node: fx.Node = graph.call_function(
                 torch.ops.ao.wait_tensor.default,
-                args=(offload_node, None, node),
+                args=(offload_node, None, last_user),
                 name=CPU_OFFLOAD_PREFIX + str(node.name),
             )
             wait_node.meta["val"] = offload_node.meta["val"]
@@ -372,14 +396,27 @@ def can_offload(
         log.debug("\tSkipped! %s", reason)
         return False, reason
     if node.target == operator.getitem:
-        reason = "cannot offload getitems"
-        log.debug("\tSkipped! %s", reason)
-        return False, reason
+        # A getitem unpacking a multi-output op is not inherently a storage-aliasing view.
+        # torch.library.custom_op cannot express aliasing by construction, so such an op's
+        # outputs are independently allocated tensors, unlike getitem on aten.split/unbind
+        # whose outputs really do alias the input. Use the parent's schema rather than
+        # hardcoding op knowledge: returns[i].alias_info is None iff output i is alias-free.
+        parent, index = node.args[0], node.args[1]
+        schema = getattr(getattr(parent, "target", None), "_schema", None)
+        alias_info = None
+        if schema is not None and isinstance(index, int) and index < len(schema.returns):
+            alias_info = schema.returns[index].alias_info
+        if schema is None or alias_info is not None:
+            reason = "cannot offload getitems"
+            log.debug("\tSkipped! %s", reason)
+            return False, reason
     if hasattr(node, "meta") and "val" in node.meta:
-        if (
-            isinstance(val := node.meta["val"], torch.Tensor)
-            and not val.is_contiguous()
-        ):
+        val = node.meta["val"]
+        if not isinstance(val, torch.Tensor):
+            reason = "cannot offload non-Tensor values"
+            log.debug("\tSkipped! %s", reason)
+            return False, reason
+        if not val.is_contiguous():
             reason = "cannot offload non-contiguous tensors"
             log.debug("\tSkipped! %s", reason)
             return False, reason
@@ -534,6 +571,85 @@ def find_last_compute_node(graph: fx.Graph) -> fx.Node | None:
     return None
 
 
+def _place_wait(
+    graph: fx.Graph,
+    wait_node: fx.Node,
+    anchor: fx.Node | None,
+    output_node: fx.Node,
+) -> fx.Node:
+    """Move ``wait_node`` to just after ``anchor``, clamped to its own latest input.
+
+    Returns the node the wait now follows, so a caller retiring several waits against the same
+    anchor can chain them and keep their relative order.
+
+    Positions are read from the live graph on every call rather than from a map built once.
+    Each placement moves a node, so a cached index map goes stale immediately -- and a stale
+    comparison here does not fail loudly, it silently emits a wait above its own
+    ``last_use_of_storage`` and the graph only blows up later in _validate_topological_order.
+    The map is a few thousand entries and this runs once per offloaded tensor.
+    """
+    idx = {n: i for i, n in enumerate(graph.nodes)}
+    latest_dep = max(wait_node.all_input_nodes, key=lambda n: idx[n])
+    if anchor is None or anchor not in idx or idx[anchor] < idx[latest_dep]:
+        anchor = latest_dep
+    add_order_only_dependency(wait_node, anchor)
+    anchor.append(wait_node)
+    return wait_node
+
+
+def _sink_waits_by_byte_budget(
+    graph: fx.Graph,
+    wait_nodes: list[fx.Node],
+    last_compute: fx.Node | None,
+    output_node: fx.Node,
+) -> None:
+    """Sink each forward wait as far as ``activation_offload_resident_bytes`` allows.
+
+    Walks the offloads in graph order keeping a FIFO of in-flight ones. Before admitting
+    offload *i*, waits are emitted for the oldest in-flight offloads until ``i`` fits in the
+    budget; each retired wait is anchored on ``i``, i.e. "retire the oldest as the newest is
+    submitted". Whatever is still in flight at the end sinks to the last compute node.
+
+    FIFO is not a choice so much as a consequence: every transfer shares one stream, so
+    completions arrive in issue order and there is nothing to gain from retiring out of order.
+
+    The budget is a target, not a guarantee. A wait can never precede its own
+    ``last_use_of_storage``, so a single tensor larger than the budget, or a burst of offloads
+    whose consumers all sit past the eviction point, will exceed it; ``_place_wait`` clamps and
+    the budget is momentarily overshot rather than the graph being made invalid.
+    """
+    from ..partitioners import _size_of
+
+    budget = config.activation_offload_resident_bytes
+    offload_to_wait: dict[fx.Node, fx.Node] = {}
+    for wait_node in wait_nodes:
+        offload_node = wait_node.args[0]
+        if not isinstance(offload_node, fx.Node):
+            raise RuntimeError(
+                f"Expected ao.wait_tensor input to be an FX node, got {offload_node!r}"
+            )
+        offload_to_wait[offload_node] = wait_node
+
+    pending: list[tuple[fx.Node, int]] = []  # (wait_node, bytes), oldest first
+    resident = 0
+    for node in list(graph.nodes):
+        wait_node = offload_to_wait.get(node)
+        if wait_node is None:
+            continue
+        nbytes = _size_of(node)
+        cursor: fx.Node | None = node
+        while pending and resident + nbytes > budget:
+            retired, retired_bytes = pending.pop(0)
+            cursor = _place_wait(graph, retired, cursor, output_node)
+            resident -= retired_bytes
+        pending.append((wait_node, nbytes))
+        resident += nbytes
+
+    cursor = last_compute
+    for retired, _ in pending:
+        cursor = _place_wait(graph, retired, cursor, output_node)
+
+
 def activation_offload_sink_wait_async(fwd_module: fx.GraphModule) -> None:
     """Pipeline ao.wait_tensor operations for offload completion.
 
@@ -558,6 +674,11 @@ def activation_offload_sink_wait_async(fwd_module: fx.GraphModule) -> None:
     last_compute = find_last_compute_node(graph)
     node_to_idx = {node: idx for idx, node in enumerate(graph.nodes)}
 
+    if config.activation_offload_resident_bytes > 0:
+        _sink_waits_by_byte_budget(graph, wait_nodes_to_sink, last_compute, output_node)
+        apply_order_only_dependencies(graph)
+        return
+
     for i, wait_node in enumerate(wait_nodes_to_sink):
         offload_node = wait_node.args[0]
         if not isinstance(offload_node, fx.Node):
@@ -575,8 +696,16 @@ def activation_offload_sink_wait_async(fwd_module: fx.GraphModule) -> None:
             wait_anchor = anchor_offload_node
         else:
             wait_anchor = last_compute
-        if wait_anchor is None or node_to_idx[wait_anchor] < node_to_idx[offload_node]:
-            wait_anchor = offload_node
+        # The anchor must not sit before any of the wait's own inputs. Its inputs are
+        # the offload node and `last_use_of_storage` (the tensor's last real consumer),
+        # and since ao.offload now sits at the producer rather than past that consumer,
+        # offload_{i+DISTANCE} can easily land *before* wait_i's last_use_of_storage --
+        # appending the wait there would place it above one of its own arguments and
+        # produce a non-topological graph. Clamp to the latest input instead. Indices
+        # stay valid because only wait nodes move, and no wait is ever an anchor.
+        latest_dep = max(wait_node.all_input_nodes, key=lambda n: node_to_idx[n])
+        if wait_anchor is None or node_to_idx[wait_anchor] < node_to_idx[latest_dep]:
+            wait_anchor = latest_dep
 
         if wait_anchor is not None:
             add_order_only_dependency(wait_node, wait_anchor)
@@ -585,6 +714,56 @@ def activation_offload_sink_wait_async(fwd_module: fx.GraphModule) -> None:
             output_node.prepend(wait_node)
 
     apply_order_only_dependencies(graph)
+
+
+def _is_view_like(node: fx.Node) -> bool:
+    return node.target in _LIFETIME_TRANSPARENT_TARGETS or any(
+        s in str(node.target) for s in ("view", "reshape", "permute", "transpose")
+    )
+
+
+def _find_first_compute_user(wait_node: fx.Node) -> fx.Node:
+    """First non-view call_function downstream of ``wait_node`` (breadth-first)."""
+    queue = [wait_node]
+    visited: set[fx.Node] = set()
+    while queue:
+        curr = queue.pop(0)
+        if curr in visited:
+            continue
+        visited.add(curr)
+        if (
+            curr is not wait_node
+            and curr.op == "call_function"
+            and not _is_view_like(curr)
+        ):
+            return curr
+        queue.extend(curr.users)
+    return wait_node
+
+
+def _is_real_compute_node(node: fx.Node) -> bool:
+    if node.op != "call_function":
+        return False
+    if node.target in (
+        torch.ops.ao.offload.default,
+        torch.ops.ao.reload.default,
+        torch.ops.ao.wait_tensor.default,
+    ):
+        return False
+    return not _is_view_like(node)
+
+
+def _find_compute_before(
+    node: fx.Node, nodes_list: list[fx.Node], node_to_idx: dict[fx.Node, int]
+) -> fx.Node | None:
+    node_idx = node_to_idx.get(node)
+    if node_idx is None:
+        return None
+    for idx in range(node_idx - 1, -1, -1):
+        prev = nodes_list[idx]
+        if _is_real_compute_node(prev):
+            return prev
+    return None
 
 
 def activation_reload_prefetch_async(bwd_module: fx.GraphModule) -> None:
@@ -618,69 +797,40 @@ def activation_reload_prefetch_async(bwd_module: fx.GraphModule) -> None:
     # Sort pairs chronologically based on their wait_node's index in the graph
     pairs.sort(key=lambda p: node_to_idx[p[1]])
 
-    # Always prefetch one layer ahead. Larger windows submit H2Ds too early and
-    # do not match the intended staggered reload pipeline.
+    # How far ahead of its consumer each reload is submitted.
+    #
+    # With activation_offload_resident_bytes set, the lookahead is per-reload: reload *i* is
+    # hoisted to just after wait *i-k*, where k is the largest lookahead whose reloaded-but-not-
+    # yet-consumed bytes still fit the budget. That makes the depth follow tensor size -- a
+    # 576 MiB reload gets a shallower lookahead than a handful of 1.5 MiB ones -- instead of
+    # being a fixed count that ignores it.
+    #
+    # Otherwise: one pair ahead. Note this is one *pair*, not one layer as the original comment
+    # claimed: a block here emits ~13 reload/wait pairs, so W=1 is about 8% of a layer, which is
+    # why the 576 MiB H2D only got ~0.48 ms of cover against a 1.44 ms copy.
+    from ..partitioners import _size_of
+
+    budget = config.activation_offload_resident_bytes
     W = 1
+
+    def lookahead_for(i: int) -> int:
+        """Largest k <= i such that reloads i-k+1..i fit in the residency budget."""
+        if budget <= 0:
+            return W
+        total = 0
+        k = 0
+        for j in range(i, -1, -1):
+            total += _size_of(pairs[j][0])
+            if total > budget:
+                break
+            k = i - j + 1
+        return max(1, min(k, i))
 
     # Place the reload nodes
     placeholders = [n for n in graph.nodes if n.op == "placeholder"]
     if not placeholders:
         return
     start_node = placeholders[-1]
-
-    def find_first_compute_user(wait_node: fx.Node) -> fx.Node:
-        queue = [wait_node]
-        visited = set()
-        while queue:
-            curr = queue.pop(0)
-            if curr in visited:
-                continue
-            visited.add(curr)
-
-            if curr != wait_node:
-                is_view = curr.op == "call_function" and (
-                    curr.target in _LIFETIME_TRANSPARENT_TARGETS
-                    or "view" in str(curr.target)
-                    or "reshape" in str(curr.target)
-                    or "permute" in str(curr.target)
-                    or "transpose" in str(curr.target)
-                    or curr.target == operator.getitem
-                )
-                if curr.op == "call_function" and not is_view:
-                    return curr
-
-            queue.extend(curr.users)
-
-        return wait_node
-
-    def is_real_compute_node(node: fx.Node) -> bool:
-        if node.op != "call_function":
-            return False
-        if node.target in (
-            torch.ops.ao.offload.default,
-            torch.ops.ao.reload.default,
-            torch.ops.ao.wait_tensor.default,
-        ):
-            return False
-        is_view = (
-            node.target in _LIFETIME_TRANSPARENT_TARGETS
-            or "view" in str(node.target)
-            or "reshape" in str(node.target)
-            or "permute" in str(node.target)
-            or "transpose" in str(node.target)
-            or node.target == operator.getitem
-        )
-        return not is_view
-
-    def find_compute_before(node: fx.Node) -> fx.Node | None:
-        node_idx = node_to_idx.get(node)
-        if node_idx is None:
-            return None
-        for idx in range(node_idx - 1, -1, -1):
-            prev = nodes_list[idx]
-            if is_real_compute_node(prev):
-                return prev
-        return None
 
     for i, (reload_node, wait_node) in enumerate(pairs):
         if i < W:
@@ -691,22 +841,71 @@ def activation_reload_prefetch_async(bwd_module: fx.GraphModule) -> None:
             # Submit each reload right after the previous reload is consumed.
             # ao.reload then waits for the compute stream up to this point only,
             # so the H2D copy can overlap the next layer's backward compute.
-            _, target_wait_node = pairs[i - W]
-            target_compute_node = find_first_compute_user(target_wait_node)
-            consumer_compute_node = find_first_compute_user(wait_node)
-            pre_consumer_compute_node = find_compute_before(consumer_compute_node)
+            _, target_wait_node = pairs[i - lookahead_for(i)]
             target_wait_node.append(reload_node)
-            add_order_only_dependency(wait_node, target_compute_node)
-            if pre_consumer_compute_node is not None:
-                add_order_only_dependency(wait_node, pre_consumer_compute_node)
+
+            # Order-only edges that keep a wait from being scheduled ahead of the compute it
+            # is meant to hide behind. They only stagger H2D submissions for overlap and
+            # never affect correctness, so any edge that cannot be expressed in a linear
+            # graph is skipped rather than forced.
+            #
+            # Skipped entirely when compiled autograd is active. add_order_only_dependency
+            # materializes a `control_deps` higher-order operator
+            # (torch/_inductor/fx_passes/control_dependencies.py) and Dynamo cannot trace
+            # that HOP:
+            #
+            #   Graph break ... unsupported HigherOrderOperator
+            #   Explanation: Unable to create higher order operator variable for control_deps.
+            #   Hint: This is likely to be a Dynamo bug. (gb0306)
+            #
+            # Nothing re-traces the forward, so the equivalent edges in
+            # activation_offload_sink_wait_async are safe where they are. Compiled autograd
+            # *does* re-trace the backward, and each control_deps node there splits the graph:
+            # measured on a 12-block model at offload_layers=4 the backward fragmented into
+            # ~10 graphs, the largest holding 150 of the 224 per-parameter allreduces (fused
+            # to 7) and the other 74 scattered one per graph where DDP comm bucketing cannot
+            # reach them; offload_layers=0 on the same run gave one graph, 224 allreduces,
+            # 10 buckets.
+            #
+            # Deferring them to an Inductor post-grad pass also removes the graph breaks --
+            # verified, and the HOP still reaches the scheduler -- but measured *worse* than
+            # not adding them at all on the DDPOptimizer path (median 317.1k vs 336.4k
+            # tok/s), while being neutral under compiled autograd (322.4k vs 324.9k). So the
+            # edges are kept here, where they are worth about +1.6%, and simply skipped when
+            # they would fragment the graph. The real fix is Dynamo support for control_deps.
+            if config.activation_offload_backward_order_deps:
+                cur_idx = {n: i for i, n in enumerate(graph.nodes)}
+
+                def precedes(dep: fx.Node, of: fx.Node) -> bool:
+                    # find_first_compute_user walks users breadth-first, so it can return a
+                    # node positioned *after* wait_node (seen with offloaded getitems: a wait
+                    # at index 3605 given a dependency on an aten.select.int at 3657).
+                    di, oi = cur_idx.get(dep), cur_idx.get(of)
+                    return di is not None and oi is not None and di < oi
+
+                target_compute_node = _find_first_compute_user(target_wait_node)
+                pre_consumer_compute_node = _find_compute_before(
+                    _find_first_compute_user(wait_node), nodes_list, node_to_idx
+                )
+                if precedes(target_compute_node, wait_node):
+                    add_order_only_dependency(wait_node, target_compute_node)
+                if pre_consumer_compute_node is not None and precedes(
+                    pre_consumer_compute_node, wait_node
+                ):
+                    add_order_only_dependency(wait_node, pre_consumer_compute_node)
 
             # Stagger transfer-stream submissions: ao.reload reads
             # prefetch_dependency only to wait for the current stream at this
             # graph point. Must be a single Tensor.
+            #
+            # ao.reload's schema is (tensor, device, original_size, original_stride,
+            # prefetch_dependency) -- prefetch_dependency is the 5th positional arg
+            # (index 4), not the 3rd. reload_node.args already holds 4 elements from
+            # reload_activation_bw_async, so index 2 is original_size, not a free slot.
             args = list(reload_node.args)
-            while len(args) < 3:
+            while len(args) < 5:
                 args.append(None)
-            args[2] = target_wait_node
+            args[4] = target_wait_node
             reload_node.args = tuple(args)
 
     apply_order_only_dependencies(graph)
@@ -715,11 +914,14 @@ def activation_reload_prefetch_async(bwd_module: fx.GraphModule) -> None:
 def _validate_topological_order(graph: fx.Graph) -> None:
     seen: set[fx.Node] = set()
     for node in graph.nodes:
-        missing = [dep.name for dep in node.all_input_nodes if dep not in seen]
+        missing = [dep for dep in node.all_input_nodes if dep not in seen]
         if missing:
+            pos = {n: i for i, n in enumerate(graph.nodes)}
+            detail = ", ".join(f"{d.name}@{pos.get(d)}({d.target})" for d in missing)
             raise RuntimeError(
                 f"Activation offload rewrite produced non-topological node "
-                f"{node.name}; missing dependencies: {missing}"
+                f"{node.name}@{pos.get(node)}({node.target}); missing dependencies: "
+                f"[{detail}]"
             )
         seen.add(node)
 

@@ -240,6 +240,47 @@ activation_offload_separate_stream = False
 # activation offloading wait sinking when using separate stream (fwd graph)
 activation_offload_sink_wait = False
 
+# Add order-only (happens-before) edges in the backward so a reload's wait is not scheduled
+# ahead of the compute it is meant to hide behind. Worth about +1.6% on this workload.
+#
+# Set to False when anything re-traces the backward graph -- in particular compiled autograd,
+# i.e. optimize_ddp="python_reducer". These edges materialize a `control_deps` higher-order
+# operator (torch/_inductor/fx_passes/control_dependencies.py) and Dynamo cannot trace that
+# HOP ("Unable to create higher order operator variable for control_deps", gb0306), so every
+# one of them splits the re-traced backward. Measured on a 12-block model at
+# offload_layers=4: the backward fragmented into ~10 graphs, the largest holding 150 of the
+# 224 per-parameter allreduces (which DDP comm fusion bucketed into 7) and the other 74
+# scattered one per graph where bucketing cannot reach them. With this flag off the same run
+# gives a single graph, 224 allreduces, 10 buckets.
+#
+# There is no reliable way to detect that situation from inside the partitioner: compiled
+# autograd disables itself while compiling, so its `compiled_autograd_enabled` flag reads
+# False at the point this pass runs. Hence a knob rather than a heuristic. Deferring the
+# edges to an Inductor post-grad pass also avoids the graph breaks, but measured worse than
+# omitting them on the DDPOptimizer path (median 317.1k vs 336.4k tok/s). The real fix is
+# Dynamo support for the control_deps HOP.
+activation_offload_backward_order_deps = True
+
+# Residency budget, in bytes, for activations that have been handed to the offload stream but
+# whose GPU copy has not been released yet. 0 keeps the legacy behaviour: a fixed
+# FORWARD_OFFLOAD_WAIT_DISTANCE of offloads in the forward and a fixed one-pair lookahead in the
+# backward.
+#
+# This is the knob that actually controls the overlap/memory trade. ao.wait_tensor does two jobs
+# at once -- it unblocks the compute stream and it is the point at which the source GPU buffer is
+# released -- so sinking a wait further to hide its copy keeps that buffer resident for exactly
+# that much longer. Counting offloads instead of bytes gets this wrong whenever tensor sizes
+# differ: on a 12-block model at seq 131072 one block emits 13 offloads spanning 576 MiB down to
+# 0.75 MiB, and a distance of 4 gave the 576 MiB QKV activation a 0.87 ms window against a
+# 3.61 ms copy while already holding 870 MiB of the block's 1166 MiB.
+#
+# Sizing: the budget must exceed the largest single offloaded tensor or that tensor can never be
+# in flight at all. Beyond that, zero stall needs roughly
+#   (bytes offloaded per AC region) <= budget, and (region copy time) <= (region compute time),
+# the second being a hardware limit the budget cannot fix -- on GH200 the copy engine's D2H path
+# runs at ~170 GB/s regardless of anything set here.
+activation_offload_resident_bytes = 0
+
 # If FakeTensor.data_ptr() should error.
 # This option is independent of AOTAutograd and torch.compile, but our policy
 # is to turn it off during torch.compile.
