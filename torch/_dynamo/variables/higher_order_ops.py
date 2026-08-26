@@ -46,6 +46,7 @@ from torch._guards import Source
 from torch._higher_order_ops.flex_gemm import FLEX_GEMM_OP_ALIASES
 from torch._higher_order_ops.invoke_subgraph import NestedCompileRegionOptions
 from torch._ops import HigherOrderOperator
+from torch.fx._lazy_graph_module import _LazyGraphModule
 from torch.fx.graph_module import GraphModule
 from torch.fx.passes.shape_prop import _extract_tensor_metadata
 from torch.fx.proxy import Proxy
@@ -6378,8 +6379,93 @@ class LocalMapWrappedHigherOrderVariable(WrapHigherOrderVariable):
 from .invoke_subgraph import InvokeSubgraphHigherOrderVariable
 
 
+class ControlDepsHigherOrderVariable(BaseHOPVariable):
+    """Dynamo support for the ``control_deps`` HOP.
+
+    ``control_deps(additional_deps, subgraph, *operands)`` differs from the BaseHOP shape
+    ``hop(subgraph, *operands)`` only in carrying an extra leading tuple of ordering-only
+    dependencies, so the subgraph is speculated exactly as BaseHOP does and the deps tuple is
+    put back in front of the resulting proxies.
+
+    Without this, ``TorchHigherOrderOperatorVariable.make`` falls through to ``unimplemented``
+    and every ``control_deps`` node in a re-traced graph becomes a graph break. That matters for
+    graphs produced by the activation-offloading passes: nothing re-traces the forward, but
+    compiled autograd re-traces the backward, and the breaks there fragment it badly enough to
+    defeat DDP gradient bucketing.
+    """
+
+    _HOP_NAME = "control_deps"
+    supports_input_mutation = False
+    # control_deps subgraphs legitimately alias: the HOP's contract is that pass-through args
+    # (inputs the subgraph returns unchanged) are versioned so later readers are ordered after
+    # the subgraph's ops. Leaving this False makes speculate_subgraph reject exactly those
+    # cases with "Higher order ops do not support aliasing" -- another graph break, and the
+    # one the real backward hits.
+    supports_aliasing = True
+
+    def _call_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        if len(args) < 2:
+            unimplemented(
+                gb_type="control_deps with too few arguments",
+                context=str(args),
+                explanation="control_deps expects (additional_deps, subgraph, *operands).",
+                hints=[*graph_break_hints.USER_ERROR],
+            )
+        deps_vt, subgraph_vt = args[0], args[1]
+
+        # control_dependencies.py builds the subgraph as a _LazyGraphModule, whose forward is
+        # _LazyGraphModule._lazy_forward -- a function Dynamo is told never to inline. Without
+        # materializing it first, speculating the subgraph fails with "Attempted to inline
+        # function marked as skipped ... _LazyGraphModule._lazy_forward" and we are back to a
+        # graph break, just a later one. The subgraphs are one or two nodes, so forcing codegen
+        # here costs nothing.
+        subgraph_gm = getattr(subgraph_vt, "value", None)
+        if subgraph_gm is None:
+            module_key = getattr(subgraph_vt, "module_key", None)
+            if module_key is not None:
+                subgraph_gm = tx.output.get_submodule(module_key)
+        if isinstance(subgraph_gm, _LazyGraphModule):
+            subgraph_gm.real_recompile()
+
+        (
+            p_args,
+            p_kwargs,
+            example_value,
+            body_r,
+            _,
+            _,
+            body_graph_output_vts,
+            _,
+        ) = self.create_wrapped_node(
+            tx, subgraph_vt, args[2:], {}, self._HOP_NAME, subgraph_name="subgraph"
+        )
+        if len(p_kwargs) != 0:
+            raise AssertionError("Expected p_kwargs to be empty")
+
+        # additional_deps is ordering-only: it is never read by the subgraph, it just has to
+        # reach the scheduler as the HOP's first argument.
+        deps_proxy = deps_vt.as_proxy()
+        p_args = (tuple(deps_proxy),) + tuple(p_args)
+
+        return _call_function_with_auto_output_flattening(  # type: ignore[return-value]
+            tx,
+            self.value,
+            p_args,
+            {key: value.as_proxy() for key, value in kwargs.items()},
+            example_value,
+            body_r,
+            body_graph_output_vts,
+        )
+
+
 # Map operator names to their corresponding variable for fast TorchHigherOrderOperatorVariable.make()
 _hop_name_to_variable_class = {
+    "control_deps": ControlDepsHigherOrderVariable,
     "cond": CondHigherOrderVariable,
     "switch": SwitchHigherOrderVariable,
     "while_loop": WhileLoopHigherOrderVariable,
