@@ -1661,6 +1661,20 @@ def _propagate_save_for_offloaded_deps(
             if has_recompute_policy(user):
                 user.meta["recompute"] = CheckpointPolicy.MUST_SAVE
                 flipped += 1
+                # Stop here. `user` is now saved, so its value is materialized on GPU and
+                # anything downstream of it can recompute from it normally -- the chain that
+                # depends on the offloaded tensor ends at the first node forced to save.
+                # Continuing past it walked the entire forward descendant cone: measured 1561
+                # flips from 125 tagged nodes on a 12-block model, because this walk is bounded
+                # by forward_node_names rather than by AC region, so offloading a few early
+                # blocks disabled activation-checkpoint recompute in every later block via the
+                # residual stream. The genuine one-hop constraint ("cannot recompute from a
+                # value that was moved to CPU") is already enforced independently by
+                # must_recompute(), which returns False when any input must_offload().
+                continue
+            if user.meta.get("recompute") == CheckpointPolicy.MUST_SAVE:
+                # Already saved for some other reason -- same reasoning, the chain ends here.
+                continue
             queue.append(user)
 
     if flipped:
